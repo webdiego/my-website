@@ -1,8 +1,11 @@
 "use client";
 import { Component, memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ArrowUpRight, CornerDownRight } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, CornerDownRight, Pause, Play } from "lucide-react";
 import dynamic from "next/dynamic";
 import { contacts } from "@/data/contacts";
+import { track } from "@/data/track";
+import { listen } from "./audio";
+import { channels } from "./channels";
 import { mood, type Mood } from "./mood";
 
 // WebGL is client-only; rendering it on the server causes hydration mismatches
@@ -208,14 +211,14 @@ function GetInTouch() {
   );
 }
 
-function LinkPill({ name, url }: { name: string; url: string }) {
+function LinkPill({ name, label = name, url }: { name: string; label?: string; url: string }) {
   const [text, scramble] = useScramble(name);
   return (
     <a
       href={url}
       target="_blank"
       rel="noopener noreferrer"
-      aria-label={name}
+      aria-label={label}
       onPointerEnter={scramble}
       onFocus={scramble}
       className="group flex select-none items-center justify-between gap-1 py-1 font-mono text-[11px] text-mute transition-all duration-300 active:text-bone md:gap-3 md:rounded-full md:border md:border-dashed md:border-bone/30 md:bg-ink/40 md:px-4 md:py-1.5 md:text-bone md:backdrop-blur-sm md:hover:-translate-x-1 md:hover:border-solid md:hover:border-bone md:hover:bg-bone md:hover:text-ink"
@@ -226,6 +229,67 @@ function LinkPill({ name, url }: { name: string; url: string }) {
         aria-hidden
       />
     </a>
+  );
+}
+
+// left/right only: wheel, swipes and up/down belong to the page's own scrolling
+function useZapping(zap: (step: number) => void) {
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.key === "ArrowRight") zap(1);
+      if (e.key === "ArrowLeft") zap(-1);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [zap]);
+}
+
+const BUTTON = "cursor-pointer touch-manipulation p-2 transition-colors duration-300 hover:text-bone";
+
+function ChannelSwitch({ channel, zap }: { channel: number; zap: (step: number) => void }) {
+  return (
+    <div className="-mr-2 flex items-center justify-end" role="group" aria-label="Channels">
+      <span className="mr-1 text-bone" aria-live="polite">
+        CH {pad(channel + 1, 2)} · {channels[channel]}
+      </span>
+      <button type="button" aria-label="Previous channel" onClick={() => zap(-1)} className={BUTTON}>
+        <ChevronLeft className="h-4 w-4" aria-hidden />
+      </button>
+      <button type="button" aria-label="Next channel" onClick={() => zap(1)} className={BUTTON}>
+        <ChevronRight className="h-4 w-4" aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+function Player({ title, src }: { title: string; src: string }) {
+  const audio = useRef<HTMLAudioElement>(null);
+  const context = useRef<AudioContext>(undefined);
+  const [playing, setPlaying] = useState(false);
+  useEffect(() => () => void context.current?.close(), []);
+
+  const toggle = () => {
+    const a = audio.current!;
+    if (!a.paused) return a.pause();
+    context.current ??= listen(a);
+    void context.current.resume();
+    a.play().catch(() => setPlaying(false));
+  };
+  const Icon = playing ? Pause : Play;
+  return (
+    <>
+      <audio ref={audio} src={src} loop preload="none" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />
+      <button
+        type="button"
+        aria-label={`${playing ? "Pause" : "Play"} ${title}`}
+        onClick={toggle}
+        className={`${BUTTON} -mr-2 inline-flex items-center gap-2 uppercase`}
+      >
+        {title}
+        <Icon className="h-3.5 w-3.5" aria-hidden />
+      </button>
+    </>
   );
 }
 
@@ -244,6 +308,9 @@ export default function Hero() {
     mood.current = m;
     setCurrent(m);
   }, []);
+  const [channel, setChannel] = useState(0);
+  const zap = useCallback((step: number) => setChannel((c) => (c + step + channels.length) % channels.length), []);
+  useZapping(zap);
   const onSceneError = useCallback(() => {
     setNo3d(true);
     setReady(true);
@@ -259,24 +326,28 @@ export default function Hero() {
   }, []);
 
   return (
-    <main className="relative flex min-h-svh flex-col justify-between p-6 md:p-14" data-ready={ready}>
+    <main className="relative flex min-h-svh flex-col justify-between p-6 text-bone md:p-14" data-ready={ready} data-channel={channel}>
       <div className="fixed inset-0 z-0 bg-ink">
         <SceneBoundary onError={onSceneError}>
-          <Scene ready={ready} onLoaded={onLoaded} />
+          <Scene ready={ready} onLoaded={onLoaded} channel={channel} />
         </SceneBoundary>
       </div>
       {/* loading: a single CRT line; without WebGL the flat initials stand in for the 3D mark */}
       <div className="boot-line" aria-hidden />
       {no3d && <div className="dm-flat" role="img" aria-label="DM" />}
 
-      <header className="reveal relative z-10 flex items-start justify-between" style={order(0)}>
+      <header className="relative z-10 flex items-start justify-between">
         {/* eslint-disable-next-line @next/next/no-img-element -- tiny static mark, inverted via CSS */}
-        <img src="/dm.svg" alt="DM, Diego Massarini" className="h-6 w-auto invert md:h-8" />
-        <p className="text-right font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute">
-          Diego Massarini
-          <br />
-          Developer, mostly frontend
-        </p>
+        <img src="/dm.svg" alt="DM, Diego Massarini" className="logo reveal h-6 w-auto md:h-8" style={order(0)} />
+        <div className="reveal text-right font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute" style={order(0)}>
+          <p>
+            Diego Massarini
+            <br />
+            Developer, mostly frontend
+          </p>
+          <ChannelSwitch channel={channel} zap={zap} />
+          {track && <Player {...track} />}
+        </div>
       </header>
 
       <div className="relative z-10 flex flex-col gap-6 md:flex-row md:items-end md:justify-between">
@@ -302,7 +373,6 @@ export default function Hero() {
             Based in Italy · Open to freelance ·{" "}
             <GetInTouch />
           </p>
-
         </div>
 
         <nav aria-label="Links" className="reveal flex flex-wrap gap-x-5 gap-y-1 md:flex-col md:items-end md:gap-2" style={order(2)}>

@@ -4,21 +4,70 @@ import { TessellateModifier } from "three/examples/jsm/modifiers/TessellateModif
 
 // units are the svg's (dm.svg is ~1832 wide)
 const DEPTH = 200;
-const PUFF = 170; // how far the caps balloon out
-const PUFF_REACH = 70; // distance from the outline where the balloon reaches full height
+const BEVEL_Z = 30;
+const BEVEL_XY = 14;
+const PUFF = 170; // how far the caps balloon out at the widest stroke
+const CELL = 6; // grid step of the inflated height field
 
 export const MORPH = { puff: 0 } as const;
 
 /**
- * Extrudes the DM shapes and bakes a puff morph target: the caps inflate like a balloon,
- * staying flat near the outline.
+ * Height of a membrane pinned to the outline and inflated from inside (Poisson equation), so the
+ * caps are smooth everywhere and wide strokes swell more than narrow ones. Height is sqrt(u).
+ */
+function inflate(loops: THREE.Vector2[][], box: THREE.Box3) {
+  const w = Math.ceil((box.max.x - box.min.x) / CELL) + 3;
+  const h = Math.ceil((box.max.y - box.min.y) / CELL) + 3;
+  const x0 = box.min.x - CELL;
+  const y0 = box.min.y - CELL;
+
+  const inside: number[] = [];
+  for (let row = 1; row < h - 1; row++) {
+    const y = y0 + row * CELL;
+    const cuts: number[] = [];
+    for (const points of loops) {
+      points.forEach((a, i) => {
+        const b = points[(i + 1) % points.length];
+        if (a.y > y !== b.y > y) cuts.push(a.x + ((y - a.y) / (b.y - a.y)) * (b.x - a.x));
+      });
+    }
+    cuts.sort((a, b) => a - b);
+    for (let c = 0; c + 1 < cuts.length; c += 2) {
+      const from = Math.ceil((cuts[c] - x0) / CELL);
+      const to = Math.floor((cuts[c + 1] - x0) / CELL);
+      for (let col = from; col <= to; col++) inside.push(row * w + col);
+    }
+  }
+
+  // successive over-relaxation: strokes are ~30 cells wide, so this converges long before 200
+  const u = new Float32Array(w * h);
+  for (let pass = 0; pass < 200; pass++) {
+    for (const i of inside) u[i] += 1.85 * ((u[i - 1] + u[i + 1] + u[i - w] + u[i + w] + 1) / 4 - u[i]);
+  }
+  let max = 0;
+  for (const i of inside) max = Math.max(max, u[i]);
+
+  // 0 on the outline, 1 at the highest point
+  return (x: number, y: number) => {
+    const gx = (x - x0) / CELL;
+    const gy = (y - y0) / CELL;
+    const i = Math.floor(gy) * w + Math.floor(gx);
+    const fx = gx % 1;
+    const fy = gy % 1;
+    return ((u[i] * (1 - fx) + u[i + 1] * fx) * (1 - fy) + (u[i + w] * (1 - fx) + u[i + w + 1] * fx) * fy) / max;
+  };
+}
+
+/**
+ * Extrudes the DM shapes and bakes a puff morph target: the caps inflate like a balloon.
+ * Their normals come from the surface itself: averaged over uneven triangles, chrome shows streaks.
  */
 export function buildDM(shapes: THREE.Shape[]) {
   const extruded = new THREE.ExtrudeGeometry(shapes, {
     depth: DEPTH,
     bevelEnabled: true,
-    bevelThickness: 30,
-    bevelSize: 14,
+    bevelThickness: BEVEL_Z,
+    bevelSize: BEVEL_XY,
     bevelSegments: 6,
     curveSegments: 16,
   });
@@ -31,46 +80,56 @@ export function buildDM(shapes: THREE.Shape[]) {
   g.computeBoundingBox();
   const box = g.boundingBox!;
 
-  // closed loops as segments: straight runs only keep their endpoints, so point distance isn't enough
-  const segments = shapes.flatMap((s) => {
-    const { shape, holes } = s.extractPoints(16);
-    return [shape, ...holes].flatMap((loop) => loop.map((a, i) => [a, loop[(i + 1) % loop.length]]));
-  });
-  const distToOutline = (x: number, y: number) => {
-    let best = Infinity;
-    for (const [a, b] of segments) {
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const len = dx * dx + dy * dy || 1;
-      const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / len));
-      best = Math.min(best, (a.x + t * dx - x) ** 2 + (a.y + t * dy - y) ** 2);
-    }
-    return Math.sqrt(best);
-  };
+  const height = inflate(
+    shapes.flatMap((s) => {
+      const { shape, holes } = s.extractPoints(16);
+      return [shape, ...holes];
+    }),
+    box,
+  );
 
   const pos = g.attributes.position as THREE.BufferAttribute;
   const n = pos.count;
+  const meshNormal = g.attributes.normal;
+  const normal = new Float32Array(n * 3);
   const puff = new Float32Array(n * 3);
+  const puffNormal = new Float32Array(n * 3);
   const midZ = (box.min.z + box.max.z) / 2;
+  const v = new THREE.Vector3();
 
   for (let i = 0; i < n; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
+    const side = Math.sign(z - midZ);
+    // 0 on the walls, 1 on the caps, in between on the rounded bevel
+    const rise = Math.min(1, Math.max(0, (Math.abs(z - midZ) - DEPTH / 2) / BEVEL_Z));
+    const u = rise > 0.999 ? height(x, y) : 0;
 
-    const t = Math.min(distToOutline(x, y) / PUFF_REACH, 1);
-    // circular profile: steep at the edge, round on top
-    const bulge = Math.sqrt(1 - (1 - t) ** 2) * PUFF;
-    puff.set([x, y, z + Math.sign(z - midZ) * bulge], i * 3);
+    if (u > 1e-4) {
+      const gx = (height(x + CELL, y) - height(x - CELL, y)) / (2 * CELL);
+      const gy = (height(x, y + CELL) - height(x, y - CELL)) / (2 * CELL);
+      normal.set([0, 0, side], i * 3);
+      // slope of PUFF * sqrt(u), scaled by sqrt(u) so it stays finite near the outline
+      v.set((-gx * PUFF) / 2, (-gy * PUFF) / 2, side * Math.sqrt(u)).normalize();
+    } else {
+      // away from the letter, in the plane of the page
+      const len = Math.hypot(meshNormal.getX(i), meshNormal.getY(i)) || 1;
+      const ox = meshNormal.getX(i) / len;
+      const oy = meshNormal.getY(i) / len;
+      const out = Math.sqrt(1 - rise * rise);
+      v.set(ox * out * BEVEL_Z, oy * out * BEVEL_Z, side * rise * BEVEL_XY).normalize();
+      v.toArray(normal, i * 3);
+      // inflated, the bevel is just the side of the balloon
+      v.set(ox, oy, side * rise * 0.3).normalize();
+    }
+    v.toArray(puffNormal, i * 3);
+    puff.set([x, y, z + side * Math.sqrt(u) * PUFF], i * 3);
   }
 
-  const puffed = new THREE.BufferGeometry();
-  puffed.setAttribute("position", new THREE.BufferAttribute(puff, 3));
-  puffed.setIndex(g.index);
-  puffed.computeVertexNormals();
-
+  g.setAttribute("normal", new THREE.BufferAttribute(normal, 3));
   g.morphAttributes.position = [new THREE.BufferAttribute(puff, 3)];
-  g.morphAttributes.normal = [puffed.attributes.normal];
+  g.morphAttributes.normal = [new THREE.BufferAttribute(puffNormal, 3)];
 
   // center on the extruded box so rotations pivot in the middle
   const center = box.getCenter(new THREE.Vector3());

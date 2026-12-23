@@ -21,6 +21,60 @@ body {
   background: var(--color-ink);
 }
 
+/* each channel (components/channels.ts) re-inks the page to match its 3D style */
+main[data-channel="1"] {
+  --color-bone: #ffe9cf;
+  --color-mute: #c39aa6;
+}
+
+main[data-channel="2"] {
+  --color-bone: #b9f8c6;
+  --color-mute: #62a272;
+}
+
+main[data-channel="3"] {
+  --color-ink: #e9e4da;
+  --color-bone: #12110f;
+  --color-mute: #5f5a51;
+  --color-curiosity: #b83a0b;
+  --color-creativity: #6338c4;
+  --color-details: #44700c;
+}
+
+main[data-channel="4"] {
+  --color-ink: #0d2b70;
+  --color-bone: #eef4ff;
+  --color-mute: #b3c8f2;
+}
+
+main[data-channel="5"] {
+  --color-ink: #9bbc0f;
+  --color-bone: #0f380f;
+  --color-mute: #234d1b;
+  --color-curiosity: #7a1f00;
+  --color-creativity: #3f1a8a;
+  --color-details: #00413a;
+}
+
+main[data-channel="6"] {
+  --color-bone: #ffffff;
+  --color-mute: #d6cfe0;
+}
+
+main[data-channel="7"] {
+  --color-bone: #dff8ff;
+  --color-mute: #7fb0bf;
+}
+
+/* dm.svg is black; its filter must flip with the channel, not after the entrance delay */
+main .logo {
+  transition-property: opacity, translate;
+}
+
+main:not([data-channel="3"], [data-channel="5"]) .logo {
+  filter: invert(1);
+}
+
 /* taps should feel like buttons, not flash a grey box */
 a,
 button {

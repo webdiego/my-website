@@ -6,6 +6,7 @@ import { SVGLoader } from "three/examples/jsm/loaders/SVGLoader.js";
 import * as THREE from "three";
 import { mood, moods } from "./mood";
 import { MORPH, unpackDM, type DM } from "./dmGeometry";
+import { readLevels } from "./audio";
 
 // shortcut: r3f 9.x still builds a THREE.Clock internally (deprecated since r183); drop that one
 // warning and forward everything else. Remove once r3f v10 is stable and installed.
@@ -14,14 +15,45 @@ THREE.setConsoleFunction((type: "log" | "warn" | "error", message: string, ...pa
   console[type](message, ...params);
 });
 
-// blocky plasma on a curved CRT: barrel warp, scanlines, phosphor mask, power-on intro
+// blocky plasma on a curved CRT: barrel warp, scanlines, phosphor mask, power-on intro.
+// Each channel paints its own picture (see channels.ts), after a burst of static
+const thermalRamp = /* glsl */ `
+  vec3 thermal(float t) {
+    vec3 c = mix(vec3(0.03, 0.02, 0.16), vec3(0.45, 0.04, 0.55), smoothstep(0.0, 0.3, t));
+    c = mix(c, vec3(0.96, 0.27, 0.16), smoothstep(0.25, 0.55, t));
+    c = mix(c, vec3(1.0, 0.78, 0.15), smoothstep(0.5, 0.8, t));
+    return mix(c, vec3(1.0, 0.98, 0.85), smoothstep(0.8, 1.0, t));
+  }
+`;
+
+// the four greens of the first handheld console, dithered with a 4x4 Bayer matrix
+const handheld = /* glsl */ `
+  float bayer2(vec2 a) { a = floor(a); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
+  float bayer4(vec2 a) { return bayer2(0.5 * a) * 0.25 + bayer2(a); }
+  vec3 handheld(float v, vec2 pixel) {
+    float i = floor(clamp(v, 0.0, 0.999) * 3.0 + bayer4(pixel));
+    if (i < 1.0) return vec3(0.059, 0.22, 0.059);
+    if (i < 2.0) return vec3(0.188, 0.384, 0.188);
+    if (i < 3.0) return vec3(0.545, 0.675, 0.059);
+    return vec3(0.608, 0.737, 0.059);
+  }
+`;
+
+const spectrum = /* glsl */ `
+  vec3 spectrum(float t) { return 0.5 + 0.5 * cos(6.2832 * (t + vec3(0.0, 0.33, 0.67))); }
+`;
+
 const crtFragment = /* glsl */ `
   uniform float uTime;
   uniform float uBoot;
   uniform vec2 uRes;
   uniform vec2 uMouse;
   uniform vec3 uColor;
+  uniform int uStyle;
+  uniform float uSwitch;
   varying vec2 vUv;
+
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 
   vec2 curve(vec2 uv) {
     uv = uv * 2.0 - 1.0;
@@ -43,14 +75,90 @@ const crtFragment = /* glsl */ `
     return smoothstep(0.45, 0.75, v);
   }
 
+  ${thermalRamp}
+
+  ${handheld}
+  ${spectrum}
+
+  // blueprint: a fine grid with a stronger line every fifth
+  vec3 blueprint(vec2 uv) {
+    vec2 p = (uv - 0.5) * uRes;
+    vec2 fine = step(mod(p, 24.0), vec2(1.0));
+    vec2 bold = step(mod(p, 120.0), vec2(1.0));
+    float glow = plasma(uv * vec2(uRes.x / uRes.y, 1.0) * 1.4, uTime * 0.35);
+    float line = max(max(fine.x, fine.y) * 0.1, max(bold.x, bold.y) * 0.22);
+    return mix(vec3(0.05, 0.17, 0.44), vec3(0.08, 0.24, 0.56), glow) + line;
+  }
+
+  // 8-bit: big pixels of the plasma, only ever the two light greens so the text stays readable
+  vec3 cartridge(vec2 uv) {
+    vec2 pixel = floor(uv * uRes / 6.0);
+    float v = plasma(pixel * 6.0 / uRes.y * 1.4, uTime * 0.35);
+    return handheld(0.7 + 0.3 * smoothstep(0.75, 0.35, v), pixel);
+  }
+
+  // hologram: the plasma folded into itself, like oil on water
+  vec3 oil(vec2 uv) {
+    vec2 p = uv * vec2(uRes.x / uRes.y, 1.0) * 1.2;
+    float t = uTime * 0.25;
+    p += 0.35 * vec2(sin(p.y * 4.0 + t), cos(p.x * 3.0 - t));
+    p += 0.2 * vec2(sin(p.y * 7.0 - t * 1.3), cos(p.x * 6.0 + t));
+    return spectrum(plasma(p, t) * 1.3 + t * 0.2);
+  }
+
+  // terminal: columns of characters-sized blocks falling at their own speed, each with a tail
+  float rain(vec2 uv) {
+    vec2 cell = floor(uv * uRes / vec2(9.0, 14.0));
+    float seed = hash(vec2(cell.x, 3.0));
+    float head = fract(cell.y * 0.018 + uTime * (0.08 + seed * 0.16) + seed * 7.0);
+    vec2 local = fract(uv * uRes / vec2(9.0, 14.0));
+    float block = step(0.2, local.x) * step(0.25, local.y);
+    float flick = 0.4 + 0.6 * hash(cell + floor(uTime * 6.0 + seed * 9.0));
+    return pow(1.0 - head, 5.0) * step(0.45, seed) * block * flick;
+  }
+
+  // print: ink dots on paper, their size following the plasma
+  vec3 paper(vec2 uv) {
+    vec2 p = mat2(0.7071, -0.7071, 0.7071, 0.7071) * (uv * uRes) / 7.0;
+    float v = plasma(uv * vec2(uRes.x / uRes.y, 1.0) * 1.4, uTime * 0.35);
+    float ink = 1.0 - smoothstep(-0.08, 0.08, length(fract(p) - 0.5) - 0.38 * smoothstep(0.45, 0.95, v));
+    return mix(vec3(0.914, 0.894, 0.855), vec3(0.76, 0.73, 0.68), ink);
+  }
+
   void main() {
     vec2 uv = curve(vUv);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { vec3 edge = uStyle == 3 ? vec3(0.914, 0.894, 0.855) : uStyle == 4 ? vec3(0.05, 0.17, 0.44) : uStyle == 5 ? vec3(0.608, 0.737, 0.059) : vec3(0.0);
+      gl_FragColor = vec4(edge, 1.0);
+      return; }
 
     // chromatic split, stronger at the edges like a real tube
     float ca = 0.002 + 0.004 * length(vUv - 0.5);
     vec3 col = vec3(sampleBlocks(uv + vec2(ca, 0.0)), sampleBlocks(uv), sampleBlocks(uv - vec2(ca, 0.0)));
-    col *= uColor;
+    col *= uColor * 0.32;
+
+    if (uStyle == 1) {
+      float heat = plasma(uv * vec2(uRes.x / uRes.y, 1.0) * 1.4, uTime * 0.35);
+      col = thermal(heat * 0.62) * 0.55;
+    }
+    if (uStyle == 2) col = vec3(0.25, 1.0, 0.45) * rain(uv) * 0.45;
+    if (uStyle == 6) col = oil(uv) * 0.3;
+    if (uStyle == 7) {
+      // x-ray: a scanner bar sweeping down the plate
+      float sweep = fract(uv.y + uTime * 0.12);
+      col = vec3(0.1, 0.45, 0.6) * (0.1 + 0.25 * pow(1.0 - sweep, 8.0));
+    }
+
+    // changing channel: a burst of static covers the swap
+    float snow = hash(floor(uv * uRes / 3.0) + floor(uTime * 30.0));
+    float tuned = smoothstep(0.15, 0.4, uSwitch);
+    // paper and the handheld are not CRTs: no scanlines, mask or vignette
+    if (uStyle >= 3 && uStyle <= 5) {
+      vec3 page = uStyle == 3 ? paper(uv) : uStyle == 4 ? blueprint(uv) : cartridge(uv);
+      vec3 noise = uStyle == 4 ? vec3(snow * 0.4) : vec3(0.55 + snow * 0.45);
+      gl_FragColor = vec4(mix(noise, page, tuned), 1.0);
+      return;
+    }
+    col = mix(vec3(snow * 0.4), col, tuned);
 
     float scan = 0.75 + 0.25 * sin(uv.y * uRes.y * 1.5);
     float px = mod(gl_FragCoord.x, 3.0);
@@ -63,12 +171,15 @@ const crtFragment = /* glsl */ `
     float open = step(abs(uv.y - 0.5), on * 0.5 + 0.002);
     float line = uBoot < 0.0 ? 0.0 : (1.0 - on) * smoothstep(0.01, 0.0, abs(uv.y - 0.5)) * 2.0;
 
-    col = col * scan * mask * flicker * vignette * 0.32 * open + line;
+    col = col * scan * mask * flicker * vignette * open + line;
     gl_FragColor = vec4(col + vec3(0.07, 0.066, 0.06) * vignette, 1.0);
   }
 `;
 
-function Crt({ ready }: { ready: boolean }) {
+// uSwitch once a channel is fully tuned in; reduced motion starts there and skips the static
+const TUNED = 10;
+
+function Crt({ ready, channel }: { ready: boolean; channel: number }) {
   const material = useRef<THREE.ShaderMaterial>(null);
   const target = useMemo(() => new THREE.Color(), []);
   const uniforms = useMemo(
@@ -78,11 +189,14 @@ function Crt({ ready }: { ready: boolean }) {
       uRes: { value: new THREE.Vector2(1, 1) },
       uMouse: { value: new THREE.Vector2(0.5, 0.5) },
       uColor: { value: new THREE.Color(moods.idle.color) },
+      uStyle: { value: 0 },
+      uSwitch: { value: TUNED },
     }),
     [],
   );
 
   const boot = useRef(-1);
+  const reduced = useMemo(() => matchMedia("(prefers-reduced-motion: reduce)").matches, []);
 
   useFrame(({ clock, pointer, size }, dt) => {
     const u = material.current?.uniforms;
@@ -94,6 +208,12 @@ function Crt({ ready }: { ready: boolean }) {
     u.uRes.value.set(size.width, size.height);
     u.uMouse.value.lerp(new THREE.Vector2(pointer.x * 0.5 + 0.5, pointer.y * 0.5 + 0.5), 0.03);
     u.uColor.value.lerp(target.set(moods[mood.current].color), 0.05);
+
+    if (u.uStyle.value !== channel) {
+      u.uStyle.value = channel;
+      u.uSwitch.value = reduced ? TUNED : 0;
+    }
+    u.uSwitch.value += Math.min(dt, 1 / 30);
   });
 
   return (
@@ -182,7 +302,34 @@ const ascii = {
   uAscii: { value: 0 },
   uTime: { value: 0 },
   uDpr: { value: 1 },
+  uStyle: { value: 0 },
 };
+
+const styleChunk = /* glsl */ `
+  float lit = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));
+  if (uStyle == 1) gl_FragColor.rgb = thermal(0.2 + lit * 0.85);
+  if (uStyle == 3) {
+    vec2 p = mat2(0.7071, -0.7071, 0.7071, 0.7071) * gl_FragCoord.xy / (5.0 * uDpr);
+    float ink = 1.0 - smoothstep(-0.08, 0.08, length(fract(p) - 0.5) - 0.72 * (1.0 - lit * 0.95));
+    gl_FragColor.rgb = mix(vec3(0.914, 0.894, 0.855), vec3(0.07, 0.066, 0.06), ink);
+  }
+  // 1 where the surface faces the camera, 0 on the silhouette
+  float facing = abs(dot(normalize(normal), normalize(vViewPosition)));
+  if (uStyle == 4) {
+    // outline, contour lines following the reflections, and hatching in the shadows
+    float level = lit * 3.0;
+    float contour = 1.0 - smoothstep(0.0, 1.5, abs(fract(level - 0.5) - 0.5) / max(fwidth(level), 1e-4));
+    float rim = 1.0 - smoothstep(0.2, 0.4, facing);
+    float hatch = step(mod(gl_FragCoord.x + gl_FragCoord.y, 7.0 * uDpr), uDpr) * (1.0 - smoothstep(0.1, 0.3, lit));
+    gl_FragColor.rgb = mix(vec3(0.07, 0.22, 0.54), vec3(0.93, 0.96, 1.0), clamp(max(max(contour * 0.55, rim), hatch * 0.45), 0.0, 1.0));
+  }
+  if (uStyle == 5) gl_FragColor.rgb = handheld(lit * 1.1 - 0.05, gl_FragCoord.xy / (4.0 * uDpr));
+  if (uStyle == 6) gl_FragColor.rgb = spectrum(facing * 0.9 + lit * 0.5 + uTime * 0.08) * (0.45 + 0.55 * lit) + smoothstep(0.6, 1.0, lit) * 0.6;
+  if (uStyle == 7) {
+    float rim = pow(1.0 - facing, 1.4);
+    gl_FragColor.rgb = vec3(0.55, 0.92, 1.0) * (0.1 + rim * 1.1) + lit * 0.12;
+  }
+`;
 
 const asciiChunk = /* glsl */ `
   if (uAscii > 0.001) {
@@ -214,12 +361,30 @@ function injectAscii(shader: THREE.WebGLProgramParametersWithUniforms) {
       uniform float uAscii;
       uniform float uTime;
       uniform float uDpr;
+      uniform int uStyle;
+      ${thermalRamp}
+      ${handheld}
+      ${spectrum}
       float asciiHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }`,
     )
-    .replace("#include <dithering_fragment>", `#include <dithering_fragment>\n${asciiChunk}`);
+    .replace("#include <dithering_fragment>", `#include <dithering_fragment>\n${asciiChunk}\n${styleChunk}`);
 }
 
-function Logo({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
+// what the 3D needs per channel besides its shader style; no color = the mood's own
+const LOOKS: { color?: string; ascii?: boolean; dust?: string; light?: boolean }[] = [
+  {},
+  { dust: "#ff8a3b" },
+  { color: "#5dff8f", ascii: true, dust: "#5dff8f" },
+  { dust: "#12110f", light: true },
+  { dust: "#eef4ff" },
+  { dust: "#0f380f", light: true },
+  {},
+  { dust: "#8ce9ff" },
+];
+
+type SceneProps = { ready: boolean; onLoaded: () => void; channel: number };
+
+function Logo({ ready, onLoaded, channel }: SceneProps) {
   const svg = useLoader(SVGLoader, "/dm.svg");
   const group = useRef<THREE.Group>(null);
   const solid = useRef<THREE.Mesh>(null);
@@ -229,7 +394,7 @@ function Logo({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
   const dust = useRef<THREE.Points>(null);
   const dustMaterial = useRef<THREE.ShaderMaterial>(null);
   const hovered = useRef(false);
-  const live = useRef({ tilt: 0.5, wobble: 0.15, zoom: 1, puff: 0, scatter: 0, wire: 0, ascii: 0, t: 0 });
+  const live = useRef({ tilt: 0.5, wobble: 0.15, zoom: 1, puff: 0, scatter: 0, wire: 0, ascii: 0, t: 0, beat: 0, sparkle: 0 });
   const target = useMemo(() => new THREE.Color(), []);
 
   const [dm, setDm] = useState<DM | null>(null);
@@ -269,48 +434,63 @@ function Logo({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
     return { geometry, uniforms };
   }, [dm]);
 
-  useFrame(({ pointer, viewport, clock }, frameDt) => {
+  useFrame(({ pointer, viewport, clock, scene }, frameDt) => {
     if (warmup.current >= 0 && ++warmup.current === 3) onLoaded();
     // capped like the CRT: one slow frame must not snap the grow-in to full size
     const dt = Math.min(frameDt, 1 / 30);
     const m = moods[mood.current];
     const l = live.current;
+    const look = LOOKS[channel];
     const ease = (from: number, to: number, speed = 3) => THREE.MathUtils.damp(from, to, speed, dt);
     l.tilt = ease(l.tilt, m.tilt, 4);
     l.wobble = ease(l.wobble, m.wobble);
     l.zoom = ease(l.zoom, m.zoom);
     l.puff = ease(l.puff, m.puff, 5);
-    l.ascii = ease(l.ascii, hovered.current ? 1 : 0, 5);
+    l.ascii = ease(l.ascii, hovered.current !== !!look.ascii ? 1 : 0, 5);
     // breaking apart is slow and dreamy, coming back together a little quicker
     l.scatter = ease(l.scatter, m.scatter, m.scatter > l.scatter ? 1.2 : 2);
     l.wire = ease(l.wire, m.wire, 4);
     l.t += dt;
+    // kicks inflate the mark, highs lift dust off it
+    const { bass, treble } = readLevels();
+    l.beat = ease(l.beat, bass, bass > l.beat ? 30 : 8);
+    l.sparkle = ease(l.sparkle, treble, 10);
 
     for (const mesh of [solid.current, wire.current]) {
       if (!mesh?.morphTargetInfluences?.length) continue;
-      mesh.morphTargetInfluences[MORPH.puff] = l.puff;
+      mesh.morphTargetInfluences[MORPH.puff] = Math.max(l.puff, l.beat * 0.8);
     }
     // the solid dissolves as the first particles leave
     const solidness = 1 - THREE.MathUtils.smoothstep(l.scatter, 0, 0.35);
     if (material.current && solid.current) {
-      material.current.color.lerp(target.set(m.color), 0.06);
+      material.current.color.lerp(target.set(look.color ?? m.color), 0.06);
       material.current.opacity = (1 - l.wire * 0.75) * solidness;
       solid.current.visible = solidness > 0.01;
       ascii.uAscii.value = l.ascii;
       ascii.uTime.value = clock.elapsedTime;
       ascii.uDpr.value = viewport.dpr;
+      ascii.uStyle.value = channel;
     }
     if (dustMaterial.current && dust.current) {
       const u = dustMaterial.current.uniforms;
-      u.uScatter.value = l.scatter;
+      const scatter = Math.max(l.scatter, l.sparkle * 0.4);
+      u.uScatter.value = scatter;
       u.uTime.value = clock.elapsedTime;
       u.uDpr.value = viewport.dpr;
-      dust.current.visible = l.scatter > 0.005;
+      u.uColor.value.set(look.dust ?? moods.creativity.color);
+      // light added to a light page stays invisible
+      dustMaterial.current.blending = look.light ? THREE.NormalBlending : THREE.AdditiveBlending;
+      dust.current.visible = scatter > 0.005;
     }
     if (wireMaterial.current) {
       wireMaterial.current.opacity = l.wire * 0.6;
+      wireMaterial.current.color.set(look.dust ?? moods.details.color);
       wire.current!.visible = l.wire > 0.01;
     }
+
+    // the studio lights swing around the mark, and lean with the pointer: highlights slide on the chrome
+    scene.environmentRotation.y = THREE.MathUtils.damp(scene.environmentRotation.y, Math.sin(l.t * 0.35) * 0.5 + pointer.x * 0.6, 3, dt);
+    scene.environmentRotation.x = THREE.MathUtils.damp(scene.environmentRotation.x, Math.cos(l.t * 0.27) * 0.25 - pointer.y * 0.3, 3, dt);
 
     const g = group.current;
     if (!g) return;
@@ -318,7 +498,8 @@ function Logo({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
     // stays hidden until the page says go, then grows in
     // zooming in (details) must still fit the screen width: the mark is 3.2 units wide at scale 1
     const zoomed = Math.min(fit * l.zoom, (viewport.width * 0.92) / 3.2);
-    g.scale.setScalar(THREE.MathUtils.damp(g.scale.x, ready ? zoomed : 0.001, 4, dt));
+    const size = zoomed * (1 + l.beat * 0.06);
+    g.scale.setScalar(THREE.MathUtils.damp(g.scale.x, ready ? size : 0.001, 4, dt));
     g.rotation.y = THREE.MathUtils.damp(g.rotation.y, pointer.x * l.tilt + Math.sin(l.t * 1.3) * l.wobble, 4, dt);
     g.rotation.x = THREE.MathUtils.damp(g.rotation.x, -pointer.y * l.tilt * 0.6 + Math.cos(l.t * 1.1) * l.wobble * 0.5, 4, dt);
     g.rotation.z = Math.sin(l.t * 0.9) * l.wobble * 0.15;
@@ -353,8 +534,8 @@ function Logo({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
           ref={material}
           onBeforeCompile={injectAscii}
           color={moods.idle.color}
-          metalness={0.85}
-          roughness={0.12}
+          metalness={1}
+          roughness={0.07}
           clearcoat={1}
           clearcoatRoughness={0.05}
           iridescence={0.4}
@@ -363,7 +544,7 @@ function Logo({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
         />
       </mesh>
       <mesh ref={wire} {...meshProps} visible={false}>
-        <meshBasicMaterial ref={wireMaterial} color="#c8f560" wireframe transparent opacity={0} />
+        <meshBasicMaterial ref={wireMaterial} wireframe transparent opacity={0} />
       </mesh>
       <points ref={dust} geometry={particles.geometry} scale={meshProps.scale} position={meshProps.position} visible={false}>
         <shaderMaterial
@@ -381,7 +562,7 @@ function Logo({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
 }
 
 // the page decides when to go (`ready`); the scene only reports when the geometry has landed
-export default function Scene({ ready, onLoaded }: { ready: boolean; onLoaded: () => void }) {
+export default function Scene({ ready, onLoaded, channel }: SceneProps) {
   // phones have 3x screens and weak GPUs: 1.5x max, and drop to 1x if frames start slipping
   const [dpr, setDpr] = useState(1.5);
 
@@ -399,17 +580,23 @@ export default function Scene({ ready, onLoaded }: { ready: boolean; onLoaded: (
       eventPrefix="client"
     >
       <PerformanceMonitor onDecline={() => setDpr(1)} />
-      <Crt ready={ready} />
+      <Crt ready={ready} channel={channel} />
       <Suspense fallback={null}>
-        <Logo ready={ready} onLoaded={onLoaded} />
+        <Logo ready={ready} onLoaded={onLoaded} channel={channel} />
       </Suspense>
       {/* chrome needs something to reflect: a studio built from light panels, no HDR download */}
-      <Environment resolution={256}>
+      <Environment resolution={512}>
+        {/* dim walls instead of a black void: the shadows of the chrome keep their shape */}
+        <color attach="background" args={["#3c3d42"]} />
         <Lightformer form="rect" intensity={5} position={[0, 4, 3]} scale={[10, 1.5, 1]} />
         <Lightformer form="rect" intensity={3} position={[0, -4, 2]} scale={[10, 0.6, 1]} />
         <Lightformer form="rect" intensity={2.5} color="#ff8a5b" position={[-5, 0, 1]} rotation-y={Math.PI / 2} scale={[6, 3, 1]} />
         <Lightformer form="rect" intensity={2.5} color="#7dd3c8" position={[5, -1, 1]} rotation-y={-Math.PI / 2} scale={[6, 3, 1]} />
         <Lightformer form="ring" intensity={3} position={[0, 0, -5]} scale={4} />
+        {/* behind the camera, so the faces have something to mirror: a soft window and two thin tubes */}
+        <Lightformer form="rect" intensity={0.8} position={[-2.5, 2, 6]} scale={[4, 2, 1]} target={[0, 0, 0]} />
+        <Lightformer form="rect" intensity={4} position={[2.5, 0.8, 6]} scale={[5, 0.25, 1]} target={[0, 0, 0]} />
+        <Lightformer form="rect" intensity={3} color="#ffc9a8" position={[0.5, -2.2, 6]} scale={[6, 0.2, 1]} target={[0, 0, 0]} />
       </Environment>
     </Canvas>
   );
