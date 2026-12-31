@@ -2,12 +2,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play, SkipForward } from "lucide-react";
 import type { Track } from "@/data/tracks";
-import { listen, readPeaks } from "./audio";
+import { listen } from "./audio";
 
 const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
-const BARS = 160;
-const FLAT = Array<number>(BARS).fill(0); // a thin line until the waveform has been read
+const FLAT = Array<number>(160).fill(0); // a thin line for a track without its waveform
 
 // hairlines, one pixel wide at any size; squared, because mastered music is loud nearly everywhere
 function Bars({ peaks, className, style }: { peaks: number[]; className?: string; style?: React.CSSProperties }) {
@@ -27,20 +26,8 @@ export function Player({ tracks, playing, onPlaying, buttonClass }: PlayerProps)
   const [index, setIndex] = useState(0);
   const [time, setTime] = useState(0);
   const [seconds, setSeconds] = useState(0);
-  const [waves, setWaves] = useState<Record<string, number[]>>({});
-  const { title, src } = tracks[index];
-  const peaks = waves[src] ?? FLAT;
+  const { title, peaks = FLAT } = tracks[index];
   useEffect(() => () => void context.current?.close(), []);
-
-  // only once it plays: a visitor who never presses play downloads nothing
-  const missing = playing && !waves[src];
-  useEffect(() => {
-    if (!missing) return;
-    // without its drawing the bar still seeks: keep the thin line
-    readPeaks(src, BARS)
-      .catch(() => FLAT)
-      .then((p) => setWaves((w) => ({ ...w, [src]: p })));
-  }, [missing, src]);
 
   const play = () => {
     const a = audio.current!;
@@ -67,7 +54,7 @@ export function Player({ tracks, playing, onPlaying, buttonClass }: PlayerProps)
       <audio
         ref={audio}
         src={tracks[0].src}
-        preload="none"
+        preload="metadata"
         onPlay={() => onPlaying(true)}
         onPause={() => onPlaying(false)}
         onEnded={next}

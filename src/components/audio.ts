@@ -61,19 +61,3 @@ export function updateLevels(dt: number) {
     levels.power = thump;
   } else if (swing < 0.6) armed = true;
 }
-
-/** Loudness along a whole track, 0..1, in `bars` values: the drawing in the player. */
-export async function readPeaks(src: string, bars: number) {
-  const response = await fetch(src);
-  if (!response.ok) throw new Error(`${src}: ${response.status}`);
-  // decoding resamples to the context's rate: the lowest one keeps a 10 minute track under 40 MB
-  const track = await new OfflineAudioContext(1, 1, 8000).decodeAudioData(await response.arrayBuffer());
-  const samples = track.getChannelData(0);
-  const size = samples.length / bars;
-  const loudness = Array.from({ length: bars }, (_, bar) => {
-    const part = samples.subarray(Math.floor(bar * size), Math.floor((bar + 1) * size));
-    return Math.sqrt(part.reduce((sum, s) => sum + s * s, 0) / Math.max(1, part.length));
-  });
-  const max = Math.max(...loudness) || 1;
-  return loudness.map((l) => l / max);
-}
