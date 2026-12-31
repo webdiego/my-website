@@ -7,7 +7,7 @@ const DEPTH = 200;
 const BEVEL_Z = 30;
 const BEVEL_XY = 14;
 const PUFF = 170; // how far the caps balloon out at the widest stroke
-const CELL = 6; // grid step of the inflated height field
+const CELL = 3; // grid step of the inflated height field: coarser ones nick the edge of the caps
 
 export const MORPH = { puff: 0 } as const;
 
@@ -39,10 +39,10 @@ function inflate(loops: THREE.Vector2[][], box: THREE.Box3) {
     }
   }
 
-  // successive over-relaxation: strokes are ~30 cells wide, so this converges long before 200
+  // successive over-relaxation: strokes are ~60 cells wide, so this converges long before 200
   const u = new Float32Array(w * h);
   for (let pass = 0; pass < 200; pass++) {
-    for (const i of inside) u[i] += 1.85 * ((u[i - 1] + u[i + 1] + u[i - w] + u[i + w] + 1) / 4 - u[i]);
+    for (const i of inside) u[i] += 1.9 * ((u[i - 1] + u[i + 1] + u[i - w] + u[i + w] + 1) / 4 - u[i]);
   }
   let max = 0;
   for (const i of inside) max = Math.max(max, u[i]);
@@ -58,33 +58,65 @@ function inflate(loops: THREE.Vector2[][], box: THREE.Box3) {
   };
 }
 
+// computeVertexNormals weighs faces by area, so how a wall happens to be split into triangles tips its
+// normals and streaks the chrome. Weighed by the angle at the vertex, the split no longer matters.
+function smoothNormals(g: THREE.BufferGeometry) {
+  const pos = g.attributes.position;
+  const index = g.index!;
+  const normals = new THREE.BufferAttribute(new Float32Array(pos.count * 3), 3);
+  const p = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  const [ab, ac, face, sum] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  for (let t = 0; t < index.count; t += 3) {
+    p.forEach((v, k) => v.fromBufferAttribute(pos, index.getX(t + k)));
+    for (let k = 0; k < 3; k++) {
+      ab.subVectors(p[(k + 1) % 3], p[k]);
+      ac.subVectors(p[(k + 2) % 3], p[k]);
+      face.crossVectors(ab, ac).normalize().multiplyScalar(ab.angleTo(ac));
+      const i = index.getX(t + k);
+      sum.fromBufferAttribute(normals, i).add(face);
+      normals.setXYZ(i, sum.x, sum.y, sum.z);
+    }
+  }
+  g.setAttribute("normal", normals);
+  g.normalizeNormals();
+}
+
 /**
- * Extrudes the DM shapes and bakes a puff morph target: the caps inflate like a balloon.
+ * Extrudes the DM shapes (or a visitor's name, see lettering.ts) and bakes a puff morph target: the caps inflate like a balloon.
  * Their normals come from the surface itself: averaged over uneven triangles, chrome shows streaks.
  */
-export function buildDM(shapes: THREE.Shape[]) {
+export function buildDM(source: THREE.Shape[]) {
+  // three only extrudes a hole right side out when it winds against its outline, and svg paths don't
+  // promise that: the D's inner walls came out inverted, so they were culled
+  const outlines = source.map((s) => {
+    const { shape, holes } = s.extractPoints(16);
+    const clockwise = THREE.ShapeUtils.isClockWise(shape);
+    return { shape, holes: holes.map((h) => (THREE.ShapeUtils.isClockWise(h) === clockwise ? h.reverse() : h)) };
+  });
+  const shapes = outlines.map(({ shape, holes }) => {
+    const s = new THREE.Shape(shape);
+    s.holes = holes.map((h) => new THREE.Path(h));
+    return s;
+  });
   const extruded = new THREE.ExtrudeGeometry(shapes, {
     depth: DEPTH,
     bevelEnabled: true,
     bevelThickness: BEVEL_Z,
     bevelSize: BEVEL_XY,
     bevelSegments: 6,
-    curveSegments: 16,
   });
+  extruded.deleteAttribute("normal");
+  extruded.deleteAttribute("uv");
+  // smooth first, split after: the split blends normals across each facet, so curved walls don't show steps
+  const welded = mergeVertices(extruded);
+  smoothNormals(welded);
   // caps are a few huge triangles: split them so they can bend
-  const dense = new TessellateModifier(24, 12).modify(extruded);
-  dense.deleteAttribute("normal");
-  dense.deleteAttribute("uv");
-  const g = mergeVertices(dense);
-  g.computeVertexNormals();
+  const g = mergeVertices(new TessellateModifier(24, 12).modify(welded));
   g.computeBoundingBox();
   const box = g.boundingBox!;
 
   const height = inflate(
-    shapes.flatMap((s) => {
-      const { shape, holes } = s.extractPoints(16);
-      return [shape, ...holes];
-    }),
+    outlines.flatMap(({ shape, holes }) => [shape, ...holes]),
     box,
   );
 
@@ -133,14 +165,14 @@ export function buildDM(shapes: THREE.Shape[]) {
 
   // center on the extruded box so rotations pivot in the middle
   const center = box.getCenter(new THREE.Vector3());
-  return { geometry: g, center, width: box.max.x - box.min.x };
+  return { geometry: g, center, width: box.max.x - box.min.x, height: box.max.y - box.min.y };
 }
 
 export type DM = ReturnType<typeof buildDM>;
 type TypedArray = Float32Array | Uint16Array | Uint32Array;
 
 // plain typed arrays so the worker can transfer (not copy) the result
-export function packDM({ geometry: g, center, width }: DM) {
+export function packDM({ geometry: g, center, width, height }: DM) {
   const arrays = {
     index: g.index!.array as TypedArray,
     position: g.attributes.position.array as TypedArray,
@@ -151,7 +183,7 @@ export function packDM({ geometry: g, center, width }: DM) {
   const transfer = [arrays.index, arrays.position, arrays.normal, ...arrays.morphPosition, ...arrays.morphNormal].map(
     (a) => a.buffer as ArrayBuffer,
   );
-  return { data: { ...arrays, center: center.toArray(), width }, transfer };
+  return { data: { ...arrays, center: center.toArray(), width, height }, transfer };
 }
 
 export function unpackDM(data: ReturnType<typeof packDM>["data"]): DM {
@@ -161,5 +193,5 @@ export function unpackDM(data: ReturnType<typeof packDM>["data"]): DM {
   g.setAttribute("normal", new THREE.BufferAttribute(data.normal, 3));
   g.morphAttributes.position = data.morphPosition.map((a) => new THREE.BufferAttribute(a, 3));
   g.morphAttributes.normal = data.morphNormal.map((a) => new THREE.BufferAttribute(a, 3));
-  return { geometry: g, center: new THREE.Vector3().fromArray(data.center), width: data.width };
+  return { geometry: g, center: new THREE.Vector3().fromArray(data.center), width: data.width, height: data.height };
 }

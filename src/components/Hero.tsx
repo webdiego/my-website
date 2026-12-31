@@ -1,12 +1,13 @@
 "use client";
 import { Component, memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ArrowUpRight, ChevronLeft, ChevronRight, CornerDownRight, Pause, Play } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, CornerDownRight, X } from "lucide-react";
 import dynamic from "next/dynamic";
 import { contacts } from "@/data/contacts";
-import { track } from "@/data/track";
-import { listen } from "./audio";
+import type { Track } from "@/data/tracks";
 import { channels } from "./channels";
+import { lettering, MAX_NAME } from "./lettering";
 import { mood, type Mood } from "./mood";
+import { Player } from "./Player";
 
 // WebGL is client-only; rendering it on the server causes hydration mismatches
 // memo: the hovered word lives in Hero state, and that must not re-render the 3D tree
@@ -57,7 +58,7 @@ function Readout() {
   }, []);
 
   return (
-    <span className="ml-2 hidden align-top font-mono text-[11px] leading-tight text-mute md:inline-block">
+    <span className="ml-2 hidden align-top font-mono text-[11px] leading-tight text-mute md:inline-block short:hidden">
       {pad(size.w)} × {pad(size.h)}
       <br />
       <CornerDownRight className="inline h-[1em] w-[1em] align-[-0.1em]" aria-hidden /> {pad(fps, 3)} FPS
@@ -108,11 +109,13 @@ function Word({
   id,
   current,
   onChange,
+  onPress,
   children,
 }: {
   id: Mood;
   current: Mood;
   onChange: (m: Mood) => void;
+  onPress?: () => void;
   children: string;
 }) {
   const active = current === id;
@@ -135,6 +138,7 @@ function Word({
         // a mouse click lands on a word that hover already switched on: leave it
         if (pointer.current !== "mouse") onChange(active ? "idle" : id);
         pointer.current = "";
+        onPress?.();
       }}
       className="cursor-crosshair select-none touch-manipulation font-serif text-[1.12em] italic border-b border-dotted border-current leading-none transition-[color,scale] duration-300 active:scale-95"
       style={{ color: active ? `var(--color-${id})` : undefined }}
@@ -232,10 +236,62 @@ function LinkPill({ name, label = name, url }: { name: string; label?: string; u
   );
 }
 
+// the visitor's own name, in chrome: stays in the browser, nothing is sent anywhere
+function NameForm({ onName, onClose }: { onName: (svg: string) => void; onClose: () => void }) {
+  const [status, setStatus] = useState("");
+  return (
+    <form
+      onSubmit={async (e) => {
+        e.preventDefault();
+        const input = e.currentTarget.elements.namedItem("name") as HTMLInputElement;
+        const name = input.value.trim();
+        const svg = await lettering(name).catch(() => undefined);
+        if (!svg) {
+          setStatus(svg === undefined ? "Could not load the letters, try again" : "Latin or Cyrillic letters only");
+          return input.focus();
+        }
+        setStatus(`${name}, in chrome`);
+        input.blur(); // puts the phone keyboard away, it covers the show
+        onName(svg);
+      }}
+      onKeyDown={(e) => e.key === "Escape" && onClose()}
+      className="mt-6 font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute"
+    >
+      <label htmlFor="name">Your turn: write your name</label>
+      <div className="flex items-center gap-2">
+        {/* 16px: anything smaller makes iOS zoom the page */}
+        <input
+          id="name"
+          name="name"
+          autoFocus
+          required
+          maxLength={MAX_NAME}
+          autoComplete="given-name"
+          spellCheck={false}
+          enterKeyHint="go"
+          aria-describedby="name-status"
+          onChange={() => setStatus("")}
+          className="w-44 border-b border-dotted border-current bg-transparent py-1 text-base uppercase text-bone outline-none focus-visible:border-solid focus-visible:border-bone"
+        />
+        <button type="submit" className={`${BUTTON} uppercase text-bone`}>
+          Make it chrome
+        </button>
+        <button type="button" aria-label="Back to DM" onClick={onClose} className={BUTTON}>
+          <X className="h-4 w-4" aria-hidden />
+        </button>
+      </div>
+      <p id="name-status" role="status" className="min-h-[1.625em]">
+        {status}
+      </p>
+    </form>
+  );
+}
+
 // left/right only: wheel, swipes and up/down belong to the page's own scrolling
 function useZapping(zap: (step: number) => void) {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement) return; // there the arrows move the caret
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (e.key === "ArrowRight") zap(1);
       if (e.key === "ArrowLeft") zap(-1);
@@ -263,36 +319,6 @@ function ChannelSwitch({ channel, zap }: { channel: number; zap: (step: number) 
   );
 }
 
-function Player({ title, src }: { title: string; src: string }) {
-  const audio = useRef<HTMLAudioElement>(null);
-  const context = useRef<AudioContext>(undefined);
-  const [playing, setPlaying] = useState(false);
-  useEffect(() => () => void context.current?.close(), []);
-
-  const toggle = () => {
-    const a = audio.current!;
-    if (!a.paused) return a.pause();
-    context.current ??= listen(a);
-    void context.current.resume();
-    a.play().catch(() => setPlaying(false));
-  };
-  const Icon = playing ? Pause : Play;
-  return (
-    <>
-      <audio ref={audio} src={src} loop preload="none" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />
-      <button
-        type="button"
-        aria-label={`${playing ? "Pause" : "Play"} ${title}`}
-        onClick={toggle}
-        className={`${BUTTON} -mr-2 inline-flex items-center gap-2 uppercase`}
-      >
-        {title}
-        <Icon className="h-3.5 w-3.5" aria-hidden />
-      </button>
-    </>
-  );
-}
-
 // position in the staggered entrance, read by .reveal in globals.css
 const order = (i: number) => ({ "--i": i }) as CSSProperties;
 
@@ -300,7 +326,7 @@ const order = (i: number) => ({ "--i": i }) as CSSProperties;
 const MIN_INTRO_MS = 1200;
 const MAX_INTRO_MS = 6000;
 
-export default function Hero() {
+export default function Hero({ tracks }: { tracks: Track[] }) {
   const [ready, setReady] = useState(false);
   const [no3d, setNo3d] = useState(false);
   const [current, setCurrent] = useState<Mood>("idle");
@@ -308,6 +334,25 @@ export default function Hero() {
     mood.current = m;
     setCurrent(m);
   }, []);
+  const [naming, setNaming] = useState(false);
+  const [name, setName] = useState("");
+  const showName = useCallback(
+    (svg: string) => {
+      setName(svg);
+      changeMood("idle"); // a pointer still resting on "creativity" would keep the name as dust
+    },
+    [changeMood],
+  );
+  // while music plays the words step aside: only the mark, the channels and the player stay
+  const [playing, setPlaying] = useState(false);
+  const onPlaying = useCallback(
+    (on: boolean) => {
+      setPlaying(on);
+      if (on) changeMood("idle"); // the word that set the mood is about to disappear
+    },
+    [changeMood],
+  );
+  const aside = `transition-opacity duration-700 ${playing ? "opacity-0" : ""}`;
   const [channel, setChannel] = useState(0);
   const zap = useCallback((step: number) => setChannel((c) => (c + step + channels.length) % channels.length), []);
   useZapping(zap);
@@ -326,10 +371,10 @@ export default function Hero() {
   }, []);
 
   return (
-    <main className="relative flex min-h-svh flex-col justify-between p-6 text-bone md:p-14" data-ready={ready} data-channel={channel}>
+    <main className="relative flex min-h-svh flex-col justify-between p-6 text-bone md:p-14 short:p-6" data-ready={ready} data-channel={channel}>
       <div className="fixed inset-0 z-0 bg-ink">
         <SceneBoundary onError={onSceneError}>
-          <Scene ready={ready} onLoaded={onLoaded} channel={channel} />
+          <Scene ready={ready} onLoaded={onLoaded} channel={channel} name={name} playing={playing} />
         </SceneBoundary>
       </div>
       {/* loading: a single CRT line; without WebGL the flat initials stand in for the 3D mark */}
@@ -340,26 +385,26 @@ export default function Hero() {
         {/* eslint-disable-next-line @next/next/no-img-element -- tiny static mark, inverted via CSS */}
         <img src="/dm.svg" alt="DM, Diego Massarini" className="logo reveal h-6 w-auto md:h-8" style={order(0)} />
         <div className="reveal text-right font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute" style={order(0)}>
-          <p>
+          <p className={aside} aria-hidden={playing}>
             Diego Massarini
             <br />
             Developer, mostly frontend
           </p>
           <ChannelSwitch channel={channel} zap={zap} />
-          {track && <Player {...track} />}
+          {tracks.length > 0 && <Player tracks={tracks} playing={playing} onPlaying={onPlaying} buttonClass={BUTTON} />}
         </div>
       </header>
 
-      <div className="relative z-10 flex flex-col gap-6 md:flex-row md:items-end md:justify-between">
+      <div inert={playing} className={`relative z-10 flex flex-col gap-6 md:flex-row md:items-end md:justify-between ${aside}`}>
         <div className="max-w-xl">
-          <p className="reveal text-3xl leading-tight md:text-4xl" style={order(1)}>
+          <p className="reveal text-3xl leading-tight max-[359px]:text-2xl md:text-4xl short:text-xl" style={order(1)}>
             I&apos;m a developer driven by{" "}
             <span className="whitespace-nowrap">
               <Word id="curiosity" current={current} onChange={changeMood}>
               curiosity
             </Word>,
             </span>{" "}
-            <Word id="creativity" current={current} onChange={changeMood}>
+            <Word id="creativity" current={current} onChange={changeMood} onPress={no3d ? undefined : () => setNaming(true)}>
               creativity
             </Word> and a picky eye for{" "}
             <Word id="details" current={current} onChange={changeMood}>
@@ -367,15 +412,26 @@ export default function Hero() {
             </Word>
             <Readout />
           </p>
-          <p className="reveal mt-6 font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute" style={order(1)}>
-            Currently working with <Clients />
-            <br />
-            Based in Italy · Open to freelance ·{" "}
-            <GetInTouch />
-          </p>
+          {naming ? (
+            <NameForm
+              onName={showName}
+              onClose={() => {
+                setNaming(false);
+                showName("");
+              }}
+            />
+          ) : (
+            <p className="reveal mt-6 short:mt-3 font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute" style={order(1)}>
+              Currently working with <Clients />
+              <br />
+              Based in Italy · Open to freelance <span className="max-md:hidden">· </span>
+              <br className="md:hidden" />
+              <GetInTouch />
+            </p>
+          )}
         </div>
 
-        <nav aria-label="Links" className="reveal flex flex-wrap gap-x-5 gap-y-1 md:flex-col md:items-end md:gap-2" style={order(2)}>
+        <nav aria-label="Links" className="reveal flex flex-wrap gap-x-5 gap-y-1 max-[359px]:[&_svg]:hidden md:flex-col md:items-end md:gap-2" style={order(2)}>
           {contacts.map((c) => (
             <LinkPill key={c.name} {...c} />
           ))}

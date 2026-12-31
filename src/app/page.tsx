@@ -2,6 +2,7 @@ import Hero from "@/components/Hero";
 import type { Metadata, Viewport } from "next";
 import { contacts } from "@/data/contacts";
 import { SITE_URL } from "@/data/site";
+import { readTracks } from "@/data/tracks";
 
 export const metadata: Metadata = {
   alternates: { canonical: "/" },
@@ -46,7 +47,7 @@ export default function Home() {
   return (
     <>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(person) }} />
-      <Hero />
+      <Hero tracks={readTracks()} />
     </>
   );
 }

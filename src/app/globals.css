@@ -1,6 +1,10 @@
 @import "tailwindcss";
 
+/* a phone on its side: wide enough for the desktop layout, too short for its sizes */
+@custom-variant short (@media (orientation: landscape) and (max-height: 500px));
+
 @theme {
+  --font-sans: var(--font-bricolage), system-ui, sans-serif;
   --font-serif: var(--font-instrument), Georgia, serif;
   --font-mono: var(--font-departure), ui-monospace, monospace;
   --color-ink: #12110f;
@@ -59,11 +63,6 @@ main[data-channel="5"] {
 main[data-channel="6"] {
   --color-bone: #ffffff;
   --color-mute: #d6cfe0;
-}
-
-main[data-channel="7"] {
-  --color-bone: #dff8ff;
-  --color-mute: #7fb0bf;
 }
 
 /* dm.svg is black; its filter must flip with the channel, not after the entrance delay */

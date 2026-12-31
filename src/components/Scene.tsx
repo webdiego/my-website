@@ -6,7 +6,7 @@ import { SVGLoader } from "three/examples/jsm/loaders/SVGLoader.js";
 import * as THREE from "three";
 import { mood, moods } from "./mood";
 import { MORPH, unpackDM, type DM } from "./dmGeometry";
-import { readLevels } from "./audio";
+import { HIT_LIFE, levels, updateLevels } from "./audio";
 
 // shortcut: r3f 9.x still builds a THREE.Clock internally (deprecated since r183); drop that one
 // warning and forward everything else. Remove once r3f v10 is stable and installed.
@@ -43,6 +43,20 @@ const spectrum = /* glsl */ `
   vec3 spectrum(float t) { return 0.5 + 0.5 * cos(6.2832 * (t + vec3(0.0, 0.33, 0.67))); }
 `;
 
+// uSwitch once a channel is fully tuned in; reduced motion starts there and skips the static
+const TUNED = 10;
+// seconds since the last channel change, shared by the page and the mark so they lose signal together
+const uSwitch = { value: TUNED };
+
+// how far each strip of the picture slips sideways while the signal is lost, in fractions of the screen
+const tear = /* glsl */ `
+  float tear(float y, float time, float since) {
+    float strip = floor(y * 28.0) + floor(time * 20.0) * 31.0;
+    float slip = fract(sin(strip * 12.9898) * 43758.5453) - 0.5;
+    return slip * abs(slip) * 0.5 * (1.0 - smoothstep(0.25, 0.8, since));
+  }
+`;
+
 const crtFragment = /* glsl */ `
   uniform float uTime;
   uniform float uBoot;
@@ -51,9 +65,15 @@ const crtFragment = /* glsl */ `
   uniform vec3 uColor;
   uniform int uStyle;
   uniform float uSwitch;
+  uniform float uHit;
+  uniform float uPower;
   varying vec2 vUv;
 
+  // the ring a hit in the music sends out from the mark, set once per pixel in main
+  float shock = 0.0;
+
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  ${tear}
 
   vec2 curve(vec2 uv) {
     uv = uv * 2.0 - 1.0;
@@ -65,7 +85,8 @@ const crtFragment = /* glsl */ `
     p += (uMouse - 0.5) * 0.6;
     float v = sin(p.x * 3.0 + t) + sin(p.y * 2.3 - t * 0.7)
             + sin((p.x + p.y) * 2.0 + t * 0.5) + sin(length(p - 0.5) * 6.0 - t * 1.3);
-    return v * 0.25 + 0.5;
+    // riding on the plasma, the ring comes out in each channel's own style: heat, ink dots, pixels...
+    return v * 0.25 + 0.5 + shock * 0.45;
   }
 
   float sampleBlocks(vec2 uv) {
@@ -131,6 +152,14 @@ const crtFragment = /* glsl */ `
       gl_FragColor = vec4(edge, 1.0);
       return; }
 
+    uv.x += tear(vUv.y, uTime, uSwitch);
+
+    vec2 away = (vUv - vec2(0.5, 0.57)) * vec2(uRes.x / uRes.y, 1.0);
+    float dist = length(away);
+    float front = (dist - 0.15 - uHit * 2.4) * 7.0;
+    shock = exp(-front * front) * uPower * (1.0 - smoothstep(0.3, 1.0, uHit / ${HIT_LIFE.toFixed(1)}));
+    uv -= away / max(dist, 0.001) * shock * 0.05;
+
     // chromatic split, stronger at the edges like a real tube
     float ca = 0.002 + 0.004 * length(vUv - 0.5);
     vec3 col = vec3(sampleBlocks(uv + vec2(ca, 0.0)), sampleBlocks(uv), sampleBlocks(uv - vec2(ca, 0.0)));
@@ -140,17 +169,14 @@ const crtFragment = /* glsl */ `
       float heat = plasma(uv * vec2(uRes.x / uRes.y, 1.0) * 1.4, uTime * 0.35);
       col = thermal(heat * 0.62) * 0.55;
     }
-    if (uStyle == 2) col = vec3(0.25, 1.0, 0.45) * rain(uv) * 0.45;
+    if (uStyle == 2) col = vec3(0.25, 1.0, 0.45) * (rain(uv) * 0.45 + shock * 0.12);
     if (uStyle == 6) col = oil(uv) * 0.3;
-    if (uStyle == 7) {
-      // x-ray: a scanner bar sweeping down the plate
-      float sweep = fract(uv.y + uTime * 0.12);
-      col = vec3(0.1, 0.45, 0.6) * (0.1 + 0.25 * pow(1.0 - sweep, 8.0));
-    }
 
     // changing channel: a burst of static covers the swap
     float snow = hash(floor(uv * uRes / 3.0) + floor(uTime * 30.0));
-    float tuned = smoothstep(0.15, 0.4, uSwitch);
+    float tuned = smoothstep(0.2, 0.7, uSwitch);
+    // a dark bar rolls down the snow, as when the picture loses vertical hold
+    snow *= 0.45 + 0.55 * smoothstep(0.0, 0.25, abs(fract(uv.y + uSwitch * 2.2) - 0.5));
     // paper and the handheld are not CRTs: no scanlines, mask or vignette
     if (uStyle >= 3 && uStyle <= 5) {
       vec3 page = uStyle == 3 ? paper(uv) : uStyle == 4 ? blueprint(uv) : cartridge(uv);
@@ -176,9 +202,6 @@ const crtFragment = /* glsl */ `
   }
 `;
 
-// uSwitch once a channel is fully tuned in; reduced motion starts there and skips the static
-const TUNED = 10;
-
 function Crt({ ready, channel }: { ready: boolean; channel: number }) {
   const material = useRef<THREE.ShaderMaterial>(null);
   const target = useMemo(() => new THREE.Color(), []);
@@ -191,6 +214,8 @@ function Crt({ ready, channel }: { ready: boolean; channel: number }) {
       uColor: { value: new THREE.Color(moods.idle.color) },
       uStyle: { value: 0 },
       uSwitch: { value: TUNED },
+      uHit: { value: HIT_LIFE },
+      uPower: { value: 0 },
     }),
     [],
   );
@@ -211,9 +236,13 @@ function Crt({ ready, channel }: { ready: boolean; channel: number }) {
 
     if (u.uStyle.value !== channel) {
       u.uStyle.value = channel;
-      u.uSwitch.value = reduced ? TUNED : 0;
+      uSwitch.value = reduced ? TUNED : 0;
     }
-    u.uSwitch.value += Math.min(dt, 1 / 30);
+    uSwitch.value += Math.min(dt, 1 / 30);
+    updateLevels(dt); // here because the page is drawn, and subscribed, before the mark
+    u.uHit.value = levels.hit;
+    u.uPower.value = reduced ? 0 : levels.power;
+    u.uSwitch.value = uSwitch.value; // r3f copies the uniforms: sharing the object is not enough
   });
 
   return (
@@ -234,6 +263,8 @@ function Crt({ ready, channel }: { ready: boolean; channel: number }) {
 // every vertex of the DM becomes a particle: each one leaves at its own moment, swirls around
 // the mark's vertical axis and drifts out, so the logo crumbles and later reassembles
 const dustVertex = /* glsl */ `
+  attribute vec3 aFrom;
+  uniform float uMorph;
   uniform float uScatter;
   uniform float uTime;
   uniform float uDpr;
@@ -248,7 +279,9 @@ const dustVertex = /* glsl */ `
     float s = smoothstep(r * 0.5, r * 0.5 + 0.5, uScatter);
 
     // most grains stay on the mark so the DM still reads as a dust sculpture; only a few (r^5) fly off
-    vec3 p = position - uCenter;
+    // a new mark: each grain flies over from its place on the old one, at its own moment
+    float m = smoothstep(r * 0.4, r * 0.4 + 0.6, uMorph);
+    vec3 p = mix(aFrom, position, m) + dir * sin(m * 3.1416) * 160.0 - uCenter;
     float a = s * r * 0.35 + sin(uTime * 0.6 + r * 6.28) * 0.03 * s;
     p.xz = mat2(cos(a), -sin(a), sin(a), cos(a)) * p.xz;
     float far = r * r * r * r * r;
@@ -303,6 +336,7 @@ const ascii = {
   uTime: { value: 0 },
   uDpr: { value: 1 },
   uStyle: { value: 0 },
+  uSwitch,
 };
 
 const styleChunk = /* glsl */ `
@@ -325,13 +359,17 @@ const styleChunk = /* glsl */ `
   }
   if (uStyle == 5) gl_FragColor.rgb = handheld(lit * 1.1 - 0.05, gl_FragCoord.xy / (4.0 * uDpr));
   if (uStyle == 6) gl_FragColor.rgb = spectrum(facing * 0.9 + lit * 0.5 + uTime * 0.08) * (0.45 + 0.55 * lit) + smoothstep(0.6, 1.0, lit) * 0.6;
-  if (uStyle == 7) {
-    float rim = pow(1.0 - facing, 1.4);
-    gl_FragColor.rgb = vec3(0.55, 0.92, 1.0) * (0.1 + rim * 1.1) + lit * 0.12;
-  }
+  // characters take one flat ink: shaded like the solid, they turn the color of the page and vanish
+  if (glyph && uStyle == 3) gl_FragColor.rgb = vec3(0.07, 0.066, 0.06);
+  if (glyph && uStyle == 4) gl_FragColor.rgb = vec3(0.93, 0.96, 1.0);
+  if (glyph && uStyle == 5) gl_FragColor.rgb = vec3(0.059, 0.22, 0.059);
+  // changing channel: the same static as the page behind eats the mark, then lets it go
+  if (asciiHash(floor(gl_FragCoord.xy / (3.0 * uDpr)) + floor(uTime * 30.0)) < 1.0 - smoothstep(0.2, 0.7, uSwitch))
+    gl_FragColor.rgb = vec3(asciiHash(floor(gl_FragCoord.xy / (3.0 * uDpr)) - floor(uTime * 30.0)));
 `;
 
 const asciiChunk = /* glsl */ `
+  bool glyph = false;
   if (uAscii > 0.001) {
     vec2 cellSize = vec2(7.0, 11.0) * uDpr;
     vec2 id = floor(gl_FragCoord.xy / cellSize);
@@ -340,12 +378,16 @@ const asciiChunk = /* glsl */ `
       vec2 local = fract(gl_FragCoord.xy / cellSize);
       float lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));
       // chrome sits in a narrow mid-grey band: stretch it so the reflections use the whole ramp
-      float idx = floor(clamp((lum - 0.08) * 2.6, 0.0, 0.999) * ${GLYPHS.length}.0);
+      float tone = clamp((lum - 0.08) * 2.6, 0.0, 0.999);
+      // dark ink on a light page: the shadows get the dense characters
+      if (uStyle == 3 || uStyle == 5) tone = 0.999 - tone;
+      float idx = floor(tone * ${GLYPHS.length}.0);
       // a few cells keep scrambling, like a terminal that never settles
       float tick = floor(uTime * 14.0);
       if (asciiHash(id + tick) < 0.07) idx = floor(asciiHash(id - tick) * ${GLYPHS.length}.0);
       float ink = texture2D(uGlyphs, vec2((idx + local.x) / ${GLYPHS.length}.0, local.y)).r;
       if (ink < 0.4) discard;
+      glyph = true;
       gl_FragColor = linearToOutputTexel(vec4(diffuseColor.rgb * (0.6 + lum), diffuseColor.a));
     }
   }
@@ -353,6 +395,13 @@ const asciiChunk = /* glsl */ `
 
 function injectAscii(shader: THREE.WebGLProgramParametersWithUniforms) {
   Object.assign(shader.uniforms, ascii);
+  shader.vertexShader = shader.vertexShader
+    .replace("#include <common>", `#include <common>\nuniform float uTime;\nuniform float uSwitch;\n${tear}`)
+    .replace(
+      "#include <project_vertex>",
+      `#include <project_vertex>
+      gl_Position.x -= 2.0 * gl_Position.w * tear(gl_Position.y / gl_Position.w * 0.5 + 0.5, uTime, uSwitch);`,
+    );
   shader.fragmentShader = shader.fragmentShader
     .replace(
       "#include <common>",
@@ -362,6 +411,7 @@ function injectAscii(shader: THREE.WebGLProgramParametersWithUniforms) {
       uniform float uTime;
       uniform float uDpr;
       uniform int uStyle;
+      uniform float uSwitch;
       ${thermalRamp}
       ${handheld}
       ${spectrum}
@@ -379,12 +429,28 @@ const LOOKS: { color?: string; ascii?: boolean; dust?: string; light?: boolean }
   { dust: "#eef4ff" },
   { dust: "#0f380f", light: true },
   {},
-  { dust: "#8ce9ff" },
 ];
 
-type SceneProps = { ready: boolean; onLoaded: () => void; channel: number };
+// svg markup of the visitor's name, "" for the DM
+type SceneProps = { ready: boolean; onLoaded: () => void; channel: number; name: string; playing: boolean };
 
-function Logo({ ready, onLoaded, channel }: SceneProps) {
+// world size of the mark: the DM fills the height (and is 3.2 wide), long names stop at the width
+const unitOf = (dm: DM) => Math.min(4.8 / dm.width, 1.22 / dm.height);
+
+// where each grain of `to` starts from on `from`, in the units of `to`
+function startsOn(from: DM, to: DM) {
+  const source = from.geometry.attributes.position;
+  const starts = new Float32Array(to.geometry.attributes.position.count * 3);
+  const ratio = unitOf(from) / unitOf(to);
+  const v = new THREE.Vector3();
+  for (let i = 0; i < starts.length; i += 3) {
+    v.fromBufferAttribute(source, Math.floor((i / starts.length) * source.count));
+    v.sub(from.center).multiplyScalar(ratio).add(to.center).toArray(starts, i);
+  }
+  return new THREE.BufferAttribute(starts, 3);
+}
+
+function Logo({ ready, onLoaded, channel, name, playing }: SceneProps) {
   const svg = useLoader(SVGLoader, "/dm.svg");
   const group = useRef<THREE.Group>(null);
   const solid = useRef<THREE.Mesh>(null);
@@ -394,20 +460,33 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
   const dust = useRef<THREE.Points>(null);
   const dustMaterial = useRef<THREE.ShaderMaterial>(null);
   const hovered = useRef(false);
-  const live = useRef({ tilt: 0.5, wobble: 0.15, zoom: 1, puff: 0, scatter: 0, wire: 0, ascii: 0, t: 0, beat: 0, sparkle: 0 });
+  const live = useRef({ tilt: 0.5, wobble: 0.15, zoom: 1, puff: 0, scatter: 0, wire: 0, ascii: 0, t: 0, beat: 0, sparkle: 0, morph: 1, lift: 0.2 });
   const target = useMemo(() => new THREE.Color(), []);
 
   const [dm, setDm] = useState<DM | null>(null);
+  const [starts, setStarts] = useState<THREE.BufferAttribute | null>(null);
+  // the mark crumbles while its replacement is being built, and is swapped once it is all dust
+  const building = useRef(false);
+  const next = useRef<DM | null>(null);
+  const reduced = useMemo(() => matchMedia("(prefers-reduced-motion: reduce)").matches, []);
 
   useEffect(() => {
+    building.current = true;
     const worker = new Worker(new URL("./dm.worker.ts", import.meta.url), { type: "module" });
     worker.onmessage = (e) => {
-      setDm(unpackDM(e.data));
+      next.current = unpackDM(e.data);
       worker.terminate();
     };
-    worker.postMessage(svg.paths.flatMap((p) => p.toShapes()).map((s) => s.toJSON()));
-    return () => worker.terminate();
-  }, [svg]);
+    worker.onerror = () => (building.current = false);
+    const { paths } = name ? new SVGLoader().parse(name) : svg;
+    worker.postMessage(paths.flatMap((p) => p.toShapes()).map((s) => s.toJSON()));
+    return () => {
+      worker.terminate();
+      next.current = null;
+    };
+  }, [svg, name]);
+
+  useEffect(() => () => dm?.geometry.dispose(), [dm]);
 
   // compile the (heavy) chrome shader before saying go, or its first frame freezes the intro.
   // Mobile GPUs (iOS especially) only really link on the first draw, so also wait for a few
@@ -424,7 +503,9 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
     if (!dm) return null;
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", dm.geometry.attributes.position);
+    geometry.setAttribute("aFrom", starts ?? dm.geometry.attributes.position);
     const uniforms = {
+      uMorph: { value: 1 },
       uScatter: { value: 0 },
       uTime: { value: 0 },
       uDpr: { value: 1 },
@@ -432,7 +513,8 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
       uColor: { value: new THREE.Color(moods.creativity.color) },
     };
     return { geometry, uniforms };
-  }, [dm]);
+  }, [dm, starts]);
+  useEffect(() => () => particles?.geometry.dispose(), [particles]);
 
   useFrame(({ pointer, viewport, clock, scene }, frameDt) => {
     if (warmup.current >= 0 && ++warmup.current === 3) onLoaded();
@@ -440,6 +522,16 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
     const dt = Math.min(frameDt, 1 / 30);
     const m = moods[mood.current];
     const l = live.current;
+    if (next.current && (!dm || reduced || l.scatter > 0.9)) {
+      if (dm && !reduced) {
+        setStarts(startsOn(dm, next.current));
+        l.morph = 0;
+      }
+      setDm(next.current);
+      next.current = null;
+      building.current = false;
+    } else l.morph = Math.min(1, l.morph + dt / 1.6);
+    const crumbling = !!dm && !reduced && (building.current || l.morph < 0.75);
     const look = LOOKS[channel];
     const ease = (from: number, to: number, speed = 3) => THREE.MathUtils.damp(from, to, speed, dt);
     l.tilt = ease(l.tilt, m.tilt, 4);
@@ -448,13 +540,14 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
     l.puff = ease(l.puff, m.puff, 5);
     l.ascii = ease(l.ascii, hovered.current !== !!look.ascii ? 1 : 0, 5);
     // breaking apart is slow and dreamy, coming back together a little quicker
-    l.scatter = ease(l.scatter, m.scatter, m.scatter > l.scatter ? 1.2 : 2);
+    if (crumbling) l.scatter = ease(l.scatter, 1, 3);
+    else l.scatter = ease(l.scatter, m.scatter, m.scatter > l.scatter ? 1.2 : 2);
     l.wire = ease(l.wire, m.wire, 4);
     l.t += dt;
     // kicks inflate the mark, highs lift dust off it
-    const { bass, treble } = readLevels();
+    const { bass, treble } = levels;
     l.beat = ease(l.beat, bass, bass > l.beat ? 30 : 8);
-    l.sparkle = ease(l.sparkle, treble, 10);
+    l.sparkle = ease(l.sparkle, treble * 0.35, 20);
 
     for (const mesh of [solid.current, wire.current]) {
       if (!mesh?.morphTargetInfluences?.length) continue;
@@ -475,6 +568,7 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
       const u = dustMaterial.current.uniforms;
       const scatter = Math.max(l.scatter, l.sparkle * 0.4);
       u.uScatter.value = scatter;
+      u.uMorph.value = l.morph;
       u.uTime.value = clock.elapsedTime;
       u.uDpr.value = viewport.dpr;
       u.uColor.value.set(look.dust ?? moods.creativity.color);
@@ -493,23 +587,24 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
     scene.environmentRotation.x = THREE.MathUtils.damp(scene.environmentRotation.x, Math.cos(l.t * 0.27) * 0.25 - pointer.y * 0.3, 3, dt);
 
     const g = group.current;
-    if (!g) return;
-    const fit = Math.min(1, viewport.width / 4.2);
+    if (!g || !dm) return;
+    const width = dm.width * unitOf(dm);
+    const fit = Math.min(1, viewport.width / (width * 1.3));
     // stays hidden until the page says go, then grows in
-    // zooming in (details) must still fit the screen width: the mark is 3.2 units wide at scale 1
-    const zoomed = Math.min(fit * l.zoom, (viewport.width * 0.92) / 3.2);
+    // zooming in (details) must still fit the screen width
+    const zoomed = Math.min(fit * l.zoom, (viewport.width * 0.92) / width);
     const size = zoomed * (1 + l.beat * 0.06);
     g.scale.setScalar(THREE.MathUtils.damp(g.scale.x, ready ? size : 0.001, 4, dt));
     g.rotation.y = THREE.MathUtils.damp(g.rotation.y, pointer.x * l.tilt + Math.sin(l.t * 1.3) * l.wobble, 4, dt);
     g.rotation.x = THREE.MathUtils.damp(g.rotation.x, -pointer.y * l.tilt * 0.6 + Math.cos(l.t * 1.1) * l.wobble * 0.5, 4, dt);
     g.rotation.z = Math.sin(l.t * 0.9) * l.wobble * 0.15;
-    // the bio sits bottom-left: lift the mark clear of it (much more on portrait screens)
-    const lift = viewport.height * (viewport.aspect < 1 ? 0.2 : 0.07);
-    g.position.y = lift + Math.sin(l.t * 0.8) * 0.06;
+    // the bio sits bottom-left: lift the mark clear of it (much more on portrait screens, until music hides it)
+    l.lift = ease(l.lift, viewport.aspect < 1 && !playing ? 0.2 : 0.07);
+    g.position.y = viewport.height * l.lift + Math.sin(l.t * 0.8) * 0.06;
   });
 
   if (!dm || !particles) return null;
-  const unit = 3.2 / dm.width;
+  const unit = unitOf(dm);
   // svg y points down: flip it, and pivot around the center of the extruded box
   const meshProps = {
     geometry: dm.geometry,
@@ -562,7 +657,7 @@ function Logo({ ready, onLoaded, channel }: SceneProps) {
 }
 
 // the page decides when to go (`ready`); the scene only reports when the geometry has landed
-export default function Scene({ ready, onLoaded, channel }: SceneProps) {
+export default function Scene({ ready, onLoaded, channel, name, playing }: SceneProps) {
   // phones have 3x screens and weak GPUs: 1.5x max, and drop to 1x if frames start slipping
   const [dpr, setDpr] = useState(1.5);
 
@@ -582,7 +677,7 @@ export default function Scene({ ready, onLoaded, channel }: SceneProps) {
       <PerformanceMonitor onDecline={() => setDpr(1)} />
       <Crt ready={ready} channel={channel} />
       <Suspense fallback={null}>
-        <Logo ready={ready} onLoaded={onLoaded} channel={channel} />
+        <Logo ready={ready} onLoaded={onLoaded} channel={channel} name={name} playing={playing} />
       </Suspense>
       {/* chrome needs something to reflect: a studio built from light panels, no HDR download */}
       <Environment resolution={512}>
@@ -593,6 +688,9 @@ export default function Scene({ ready, onLoaded, channel }: SceneProps) {
         <Lightformer form="rect" intensity={2.5} color="#ff8a5b" position={[-5, 0, 1]} rotation-y={Math.PI / 2} scale={[6, 3, 1]} />
         <Lightformer form="rect" intensity={2.5} color="#7dd3c8" position={[5, -1, 1]} rotation-y={-Math.PI / 2} scale={[6, 3, 1]} />
         <Lightformer form="ring" intensity={3} position={[0, 0, -5]} scale={4} />
+        {/* seen from the front, the walls mirror what is behind the mark: without these they sink into the page */}
+        <Lightformer form="rect" intensity={1.6} color="#ffb48f" position={[-4, 0, -4]} scale={[2, 8, 1]} target={[0, 0, 0]} />
+        <Lightformer form="rect" intensity={1.6} color="#a9e6dc" position={[4, 0, -4]} scale={[2, 8, 1]} target={[0, 0, 0]} />
         {/* behind the camera, so the faces have something to mirror: a soft window and two thin tubes */}
         <Lightformer form="rect" intensity={0.8} position={[-2.5, 2, 6]} scale={[4, 2, 1]} target={[0, 0, 0]} />
         <Lightformer form="rect" intensity={4} position={[2.5, 0.8, 6]} scale={[5, 0.25, 1]} target={[0, 0, 0]} />
