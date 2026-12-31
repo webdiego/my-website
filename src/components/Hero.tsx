@@ -390,11 +390,13 @@ export default function Hero({ tracks }: { tracks: Track[] }) {
         <div className="reveal text-right font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute" style={order(0)}>
           <p className={aside} aria-hidden={playing}>
             Diego Massarini
-            <br />
-            Developer, mostly frontend
+            <span className="max-md:hidden">
+              <br />
+              Developer, mostly frontend
+            </span>
           </p>
           {/* on phones music sits left and channels right, so a thumb cannot hit one for the other */}
-          <div className="flex flex-row-reverse items-center justify-between md:flex-col md:items-end">
+          <div className="flex flex-row-reverse items-center justify-between max-md:mt-2 md:flex-col md:items-end">
             <ChannelSwitch channel={channel} zap={zap} />
             {tracks.length > 0 && <Player tracks={tracks} playing={playing} onPlaying={onPlaying} buttonClass={TAP} />}
           </div>
@@ -428,11 +430,12 @@ export default function Hero({ tracks }: { tracks: Track[] }) {
             />
           ) : (
             <p className="reveal mt-6 short:mt-3 font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute" style={order(1)}>
-              Currently working with <Clients />
-              <br />
-              Based in Italy · Open to freelance <span className="max-md:hidden">· </span>
-              <br className="md:hidden" />
-              <GetInTouch />
+              <span className="max-md:hidden">
+                Currently working with <Clients />
+                <br />
+                Based in Italy ·{" "}
+              </span>
+              Open to freelance · <GetInTouch />
             </p>
           )}
         </div>
