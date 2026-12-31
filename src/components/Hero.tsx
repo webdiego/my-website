@@ -302,17 +302,20 @@ function useZapping(zap: (step: number) => void) {
 }
 
 const BUTTON = "cursor-pointer touch-manipulation p-2 transition-colors duration-300 hover:text-bone";
+// 44px under a finger
+const TAP = `${BUTTON} pointer-coarse:p-3.5`;
 
 function ChannelSwitch({ channel, zap }: { channel: number; zap: (step: number) => void }) {
   return (
-    <div className="-mr-2 flex items-center justify-end" role="group" aria-label="Channels">
-      <span className="mr-1 text-bone" aria-live="polite">
-        CH {pad(channel + 1, 2)} · {channels[channel]}
+    <div className="-mr-2 flex items-center justify-end pointer-coarse:-mr-3.5" role="group" aria-label="Channels">
+      <span className="mr-1 whitespace-nowrap text-bone" aria-live="polite">
+        <span className="max-[389px]:hidden">CH </span>
+        {pad(channel + 1, 2)} · {channels[channel]}
       </span>
-      <button type="button" aria-label="Previous channel" onClick={() => zap(-1)} className={BUTTON}>
+      <button type="button" aria-label="Previous channel" onClick={() => zap(-1)} className={TAP}>
         <ChevronLeft className="h-4 w-4" aria-hidden />
       </button>
-      <button type="button" aria-label="Next channel" onClick={() => zap(1)} className={BUTTON}>
+      <button type="button" aria-label="Next channel" onClick={() => zap(1)} className={TAP}>
         <ChevronRight className="h-4 w-4" aria-hidden />
       </button>
     </div>
@@ -381,17 +384,20 @@ export default function Hero({ tracks }: { tracks: Track[] }) {
       <div className="boot-line" aria-hidden />
       {no3d && <div className="dm-flat" role="img" aria-label="DM" />}
 
-      <header className="relative z-10 flex items-start justify-between">
+      <header className="relative z-10">
         {/* eslint-disable-next-line @next/next/no-img-element -- tiny static mark, inverted via CSS */}
-        <img src="/dm.svg" alt="DM, Diego Massarini" className="logo reveal h-6 w-auto md:h-8" style={order(0)} />
+        <img src="/dm.svg" alt="DM, Diego Massarini" className="logo reveal absolute left-0 top-0 h-6 w-auto md:h-8" style={order(0)} />
         <div className="reveal text-right font-mono text-[11px] uppercase leading-relaxed tracking-wider text-mute" style={order(0)}>
           <p className={aside} aria-hidden={playing}>
             Diego Massarini
             <br />
             Developer, mostly frontend
           </p>
-          <ChannelSwitch channel={channel} zap={zap} />
-          {tracks.length > 0 && <Player tracks={tracks} playing={playing} onPlaying={onPlaying} buttonClass={BUTTON} />}
+          {/* on phones music sits left and channels right, so a thumb cannot hit one for the other */}
+          <div className="flex flex-row-reverse items-center justify-between md:flex-col md:items-end">
+            <ChannelSwitch channel={channel} zap={zap} />
+            {tracks.length > 0 && <Player tracks={tracks} playing={playing} onPlaying={onPlaying} buttonClass={TAP} />}
+          </div>
         </div>
       </header>
 

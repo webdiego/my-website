@@ -74,8 +74,8 @@ export function Player({ tracks, playing, onPlaying, buttonClass }: PlayerProps)
         onLoadedMetadata={(e) => setSeconds(e.currentTarget.duration)}
         onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
       />
-      <div className="-mr-2 flex items-center justify-end" role="group" aria-label="Music">
-        <span className="mr-1">Music</span>
+      <div className="flex items-center md:-mr-2 md:pointer-coarse:-mr-3.5 md:pointer-coarse:mt-3" role="group" aria-label="Music">
+        <span className="mr-1 max-[359px]:hidden">Music</span>
         <button
           type="button"
           aria-label={`${playing ? "Pause" : "Play"} ${title}`}
